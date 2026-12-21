@@ -1,0 +1,3 @@
+# Optional, only for NVIDIA GPUs (large download)
+nvidia-cublas-cu12
+nvidia-cudnn-cu12>=9,<10

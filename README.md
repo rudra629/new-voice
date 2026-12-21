@@ -27,6 +27,9 @@ You can use the "Test without mic" box straight away. Port 8001 leaves 8000 free
 
 PowerShell: `$env:ELEVENLABS_API_KEY="..."` - never commit the key.
 
+If the terminal says the GPU cannot be used, run `pip install -r requirements-gpu.txt` and restart.
+The app works on the CPU without it, only slower.
+
 ## Customise
 
 - `places.py`: suburbs and localities it knows. Add your own.

@@ -22,7 +22,8 @@ ELEVENLABS_TIMEOUT = 10
 # "large-v3-turbo" is the accurate choice for Hindi/Marathi.
 # On a slow laptop CPU use "small" (faster, less accurate).
 WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL", "large-v3-turbo")
-DEVICE = os.getenv("WHISPER_DEVICE", "auto")   # auto = NVIDIA GPU if present, else CPU
+DEVICE = os.getenv("WHISPER_DEVICE", "auto")   # auto = NVIDIA GPU if it passes a test, else CPU
+GPU_TEST_SECONDS = 60
 # Whisper often mistakes short Hindi shouts for Urdu/Nepali etc., so its choice is
 # limited to these languages. Add "ta", "te", "kn", "bn"... if you need them.
 ALLOWED_LANGUAGES = ["hi", "mr", "en", "gu"]
