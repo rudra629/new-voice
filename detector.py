@@ -7,7 +7,8 @@ import numpy as np
 
 import config
 from stt import SpeechToText
-from understanding import LABELS, understand
+from hotwords import LABELS
+from understanding import understand
 
 
 class DistressVoiceDetector:

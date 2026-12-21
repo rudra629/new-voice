@@ -144,8 +144,16 @@ def dashboard():
         <div>Room noise: <b id="noise">-</b> dB | Records above: <b id="trigger">-</b> dB</div>
         <div>Speech recognition: <b id="engine">-</b>
           <select id="lang" onchange="restartListening()">
-            <option value="hi-IN">Hindi / Hinglish</option><option value="mr-IN">Marathi</option>
-            <option value="en-IN">English</option><option value="gu-IN">Gujarati</option>
+            <option value="hi-IN">Hindi / Hinglish / Urdu</option>
+            <option value="en-IN">English</option>
+            <option value="mr-IN">Marathi</option>
+            <option value="gu-IN">Gujarati</option>
+            <option value="pa-Guru-IN">Punjabi</option>
+            <option value="bn-IN">Bengali</option>
+            <option value="ta-IN">Tamil</option>
+            <option value="te-IN">Telugu</option>
+            <option value="kn-IN">Kannada</option>
+            <option value="ml-IN">Malayalam</option>
           </select>
           <button onclick="startListening()">Start listening</button></div>
         <div>Hearing now: <i id="live">-</i></div>
@@ -205,6 +213,7 @@ def dashboard():
             document.getElementById('live').innerText = live || '-';
           };
           r.onerror = e => {
+            if (e.error === 'language-not-supported') { speechState = 'This browser cannot recognise that language'; wanted = false; }
             if (PROBLEMS[e.error]) speechState = PROBLEMS[e.error];
             if (e.error === 'network') delay = 3000;
             else if (PROBLEMS[e.error]) wanted = false;
