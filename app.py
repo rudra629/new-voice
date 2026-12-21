@@ -1,5 +1,9 @@
+import io
+import wave
+
+import numpy as np
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 import requests
 import config
@@ -47,8 +51,37 @@ def get_status():
         "db_threshold": float(detector.db_threshold),
         "status": detector.status,
         "last_heard": detector.last_heard,
+        "last_seconds": detector.last_seconds,
+        "has_clip": detector.last_clip is not None,
+        "engine": detector.engine_state,
+        "mic": detector.mic_name,
+        "noise_floor": round(detector.noise_floor, 1),
+        "trigger_db": detector.trigger_db,
         "alerts": alerts_queue[:20]
     }
+
+@app.get("/api/mics")
+def mics():
+    return detector.list_mics()
+
+class MicChoice(BaseModel):
+    id: int | None = None
+
+@app.post("/api/mic")
+def choose_mic(data: MicChoice):
+    detector.select_mic(data.id)
+    return {"ok": True}
+
+@app.get("/api/last-clip.wav")
+def last_clip():
+    """The latest recording, kept in memory only, so you can hear what the model heard."""
+    if detector.last_clip is None:
+        return Response(status_code=404)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(config.SAMPLE_RATE)
+        w.writeframes((np.clip(detector.last_clip, -1, 1) * 32767).astype("<i2").tobytes())
+    return Response(buf.getvalue(), media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 @app.post("/api/threshold")
 def update_threshold(data: ThresholdUpdate):
@@ -98,7 +131,12 @@ def dashboard():
         <div class="meter-bg"><div id="bar" class="meter-fill" style="width:0%"></div></div>
         <label>Decibel Threshold: <b id="threshVal">68</b> dB</label><br>
         <input type="range" id="slider" min="40" max="100" value="68" style="width:100%" onchange="setThreshold(this.value)">
-        <div>Last heard: <i id="heard">-</i></div><br>
+        <div>Room noise: <b id="noise">-</b> dB | Records above: <b id="trigger">-</b> dB</div>
+        <div>Speech model: <b id="engine">-</b></div>
+        <div>Mic: <select id="mic" onchange="setMic(this.value)"><option value="">System default</option></select>
+          <small id="micName"></small></div>
+        <div>Last heard: <i id="heard">-</i> <small id="took"></small>
+          <button onclick="new Audio('/api/last-clip.wav?t=' + Date.now()).play()">Play last recording</button></div><br>
         <form onsubmit="testAlert(event)">
           <input id="testText" value="bachao help aag lagi hai kandivali mein">
           <button>Test without mic</button>
@@ -116,6 +154,15 @@ def dashboard():
           });
         }
         const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+        async function setMic(id) {
+          await fetch('/api/mic', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({id: id === '' ? null : Number(id)})
+          });
+        }
+        fetch('/api/mics').then(r => r.json()).then(list => {
+          for (const m of list) document.getElementById('mic').add(new Option(m.name, m.id));
+        });
         async function testAlert(e) {
           e.preventDefault();
           await fetch('/api/test', {
@@ -132,13 +179,18 @@ def dashboard():
           const res = await fetch('/api/status');
           const data = await res.json();
           document.getElementById('status').innerText = data.status;
+          document.getElementById('noise').innerText = data.noise_floor;
+          document.getElementById('trigger').innerText = data.trigger_db;
+          document.getElementById('engine').innerText = data.engine;
+          document.getElementById('micName').innerText = 'in use: ' + data.mic;
+          document.getElementById('took').innerText = data.last_seconds ? `(took ${data.last_seconds}s)` : '';
           document.getElementById('heard').innerText = data.last_heard || '-';
           document.getElementById('db').innerText = data.current_db;
           document.getElementById('threshVal').innerText = data.db_threshold;
           document.getElementById('slider').value = data.db_threshold;
           const bar = document.getElementById('bar');
           bar.style.width = Math.min(100, data.current_db) + '%';
-          bar.style.background = data.current_db >= data.db_threshold ? '#ef4444' : '#22c55e';
+          bar.style.background = data.current_db >= data.trigger_db ? '#ef4444' : '#22c55e';
 
           document.getElementById('alerts').innerHTML = data.alerts.map(a => `
             <div class="alert ${a.status}">

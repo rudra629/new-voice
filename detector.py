@@ -20,7 +20,14 @@ class DistressVoiceDetector:
         self.status = "Starting..."
         self.last_heard = ""
         self.mic_error = self.stt_error = ""
-        self._clips = queue.Queue(maxsize=8)
+        self.engine_state = "starting"
+        self.mic_name, self.mic_device = "-", None    # None = Windows/system default
+        self._mic_changed = False
+        self.last_clip = None
+        self.last_seconds = 0.0
+        self.noise_floor = 0.0
+        self._levels = deque(maxlen=int(10 / config.CHUNK_SECONDS))
+        self._clips = queue.Queue(maxsize=3)
         self._last_alert = None
         self._last_time = 0.0
         self._lock = threading.Lock()
@@ -29,7 +36,13 @@ class DistressVoiceDetector:
     @staticmethod
     def _calculate_db(chunk: np.ndarray) -> float:
         rms = np.sqrt(np.mean(np.square(chunk)))
-        return float(round(max(0.0, 20 * np.log10(rms + 1e-6) + config.DB_CALIBRATION_OFFSET), 1))
+        return round(max(0.0, 20 * float(np.log10(rms + 1e-6)) + config.DB_CALIBRATION_OFFSET), 1)
+
+    @property
+    def trigger_db(self) -> float:
+        """The slider value, raised automatically when the room itself is noisy."""
+        return round(max(self.db_threshold,
+                         min(self.noise_floor + config.NOISE_MARGIN_DB, self.db_threshold + 15)), 1)
 
     def _idle(self):
         """Never claims to be listening while the mic or the speech model is broken."""
@@ -44,9 +57,11 @@ class DistressVoiceDetector:
         """One microphone chunk. Keeps the audio from just before the shout, and records
         until the person stops talking, so neither 'bachao' nor the place name is cut off."""
         db = self.current_db = self._calculate_db(chunk)
+        self._levels.append(db)
         if self._clip is None:
+            self.noise_floor = float(np.percentile(self._levels, 20))
             self._pre.append(chunk)
-            if db >= self.db_threshold:
+            if db >= self.trigger_db:
                 self._clip, self._peak, self._quiet, self._recorded = list(self._pre), db, 0.0, 0.0
                 self.status = f"Recording ({db} dB)..."
             return
@@ -55,28 +70,36 @@ class DistressVoiceDetector:
         self._recorded += config.CHUNK_SECONDS
         # People trail off after shouting, so "quiet" is well below the trigger level
         quiet_level = min(self.db_threshold - 10, self._peak - 15)
+        # ...but in a noisy room "quiet" can never be lower than the room itself
+        quiet_level = min(self._peak - 8, max(quiet_level, self.noise_floor + 4))
         self._quiet = self._quiet + config.CHUNK_SECONDS if db < quiet_level else 0.0
         ended = self._quiet >= config.END_SILENCE_SECONDS and self._recorded >= config.MIN_RECORD_SECONDS
         if ended or self._recorded >= config.MAX_RECORD_SECONDS:
             clip, peak = np.concatenate(self._clip), self._peak
             self._reset_recorder()
             self.status = "Analyzing speech..."
-            try:
-                self._clips.put_nowait((clip, peak))
-            except queue.Full:
-                print("[WARN] Speech recognition is falling behind; clip dropped")
+            if self._clips.full():
+                try:
+                    self._clips.get_nowait()
+                    print("[WARN] Speech recognition is falling behind; oldest clip dropped")
+                except queue.Empty:
+                    pass
+            self._clips.put((clip, peak))
 
     def _listen_loop(self):
         size = int(config.SAMPLE_RATE * config.CHUNK_SECONDS)
         while self.is_running:
             try:
                 import sounddevice as sd
-                with sd.InputStream(samplerate=config.SAMPLE_RATE, channels=1, dtype="float32",
+                self._mic_changed = False
+                self.mic_name = sd.query_devices(self.mic_device, "input")["name"]
+                print(f"[MIC] Using {self.mic_name}")
+                with sd.InputStream(device=self.mic_device, samplerate=config.SAMPLE_RATE, channels=1, dtype="float32",
                                     blocksize=size) as mic:
                     if self.mic_error:
                         self.mic_error = ""
                         self._idle()
-                    while self.is_running:
+                    while self.is_running and not self._mic_changed:
                         data, _ = mic.read(size)
                         self.feed(data[:, 0].copy())
             except Exception as e:
@@ -85,16 +108,33 @@ class DistressVoiceDetector:
                 print(f"[MIC ERROR] {e} - retrying in 3s")
                 time.sleep(3)
 
+    @staticmethod
+    def list_mics():
+        try:
+            import sounddevice as sd
+            api = sd.query_devices(kind="input")["hostapi"]
+            return [{"id": i, "name": d["name"]} for i, d in enumerate(sd.query_devices())
+                    if d["max_input_channels"] > 0 and d["hostapi"] == api]
+        except Exception as e:
+            print(f"[MIC ERROR] {e}")
+            return []
+
+    def select_mic(self, device):
+        self.mic_device = device
+        self._levels.clear()
+        self._mic_changed = True
+
     # ------------------------------------------------------------ analysis
     def _analyze_loop(self):
         # Listening continues in the other thread while this one works
         if not config.ELEVENLABS_API_KEY:
-            self.status = "Loading speech model..."
+            self.engine_state = "loading (first time downloads about 1.6 GB)"
             try:
                 self.stt.load()
             except Exception as e:
                 self.stt_error = f"Speech model failed to load: {e}"
                 print(f"[STT ERROR] {self.stt_error}")
+        self.engine_state = "failed" if self.stt_error else "ready"
         self._idle()
         while self.is_running:
             try:
@@ -103,19 +143,22 @@ class DistressVoiceDetector:
                 continue
             try:
                 started = time.time()
+                self.last_clip = clip
+                self.engine_state = "analyzing..."
                 heard = self.stt.transcribe(clip)
+                self.last_seconds = round(time.time() - started, 1)
                 print(f"[HEARD] {heard['text']!r} ({heard['engine']}, {time.time() - started:.1f}s)")
                 self.process_text(heard["text"], peak, heard)
-                self.stt_error = ""
+                self.stt_error, self.engine_state = "", "ready"
             except Exception as e:
-                self.stt_error = f"Speech recognition error: {e}"
+                self.stt_error, self.engine_state = f"Speech recognition error: {e}", "failed"
                 print(f"[STT ERROR] {e}")
             self._idle()
 
     def process_text(self, text: str, peak_db: float = 0.0, heard: dict | None = None):
         """Transcript -> alert. Returns the new/updated alert, or None."""
         heard = heard or {"language": "?", "language_prob": 0, "engine": "typed"}
-        self.last_heard = text
+        self.last_heard = text or "(no clear speech)"
         u = understand(text)
         with self._lock:
             last = self._last_alert

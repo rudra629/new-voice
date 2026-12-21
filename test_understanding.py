@@ -77,6 +77,28 @@ def test_recorder_keeps_whole_sentence():
     assert np.sum(np.abs(clip) > 0.01) > config.SAMPLE_RATE * 5.5 * 0.8
 
 
+def test_noisy_room():
+    d = DistressVoiceDetector(lambda a: None, stt=object())
+    rng = np.random.default_rng(0)
+    n = int(config.SAMPLE_RATE * config.CHUNK_SECONDS)
+
+    def play(db, seconds):
+        for _ in range(round(seconds / config.CHUNK_SECONDS)):
+            level = 10 ** ((db + rng.uniform(-2.5, 2.5) - config.DB_CALIBRATION_OFFSET) / 20)
+            d.feed((rng.standard_normal(n) * level).astype(np.float32))
+
+    play(55, 40)                       # room noise around the trigger level
+    while not d._clips.empty():        # it may record once while learning the room
+        d._clips.get()
+    play(55, 20)
+    assert d._clips.empty(), "recorded plain room noise"
+    play(70, 3)
+    play(55, 3)
+    assert d._clips.qsize() == 1
+    clip, _ = d._clips.get()
+    assert 4 < len(clip) / config.SAMPLE_RATE < 7, len(clip) / config.SAMPLE_RATE
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -1,4 +1,5 @@
 """Speech-to-text: ElevenLabs Scribe when a key is set, otherwise local Whisper."""
+import os
 import re
 import threading
 
@@ -24,11 +25,13 @@ class SpeechToText:
                     device = "cuda" if ctranslate2.get_cuda_device_count() else "cpu"
                 compute = "float16" if device == "cuda" else "int8"
                 print(f"[INIT] Loading Whisper {config.WHISPER_MODEL_SIZE} on {device} ({compute})...")
-                self._whisper = WhisperModel(config.WHISPER_MODEL_SIZE, device=device, compute_type=compute)
+                self._whisper = WhisperModel(config.WHISPER_MODEL_SIZE, device=device, compute_type=compute,
+                                             cpu_threads=max(4, (os.cpu_count() or 4) // 2))
                 print("[INIT] Whisper ready.")
             return self._whisper
 
     def transcribe(self, audio: np.ndarray) -> dict:
+        audio = self._remove_rumble(audio)
         peak = float(np.max(np.abs(audio))) if audio.size else 0.0
         if peak > 0:
             audio = audio * (0.9 / peak)
@@ -41,6 +44,15 @@ class SpeechToText:
             except (requests.RequestException, ValueError, KeyError) as e:
                 print(f"[STT WARN] ElevenLabs failed, using local Whisper: {e}")
         return self._local(audio)
+
+    @staticmethod
+    def _remove_rumble(audio):
+        """Cuts fan/AC/traffic hum below the range of the human voice."""
+        if audio.size < 2:
+            return audio
+        spectrum = np.fft.rfft(audio)
+        freq = np.fft.rfftfreq(audio.size, 1 / config.SAMPLE_RATE)
+        return np.fft.irfft(spectrum * np.clip((freq - 60) / 40, 0, 1), audio.size).astype(np.float32)
 
     def _scribe(self, audio, language=None):
         pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
@@ -73,10 +85,10 @@ class SpeechToText:
         audio = audio.astype(np.float32)
         segments, info = model.transcribe(audio, **options)
         language, prob = info.language, info.language_probability
-        if language not in config.ALLOWED_LANGUAGES:
+        if language not in config.ALLOWED_LANGUAGES or prob < 0.5:
             # segments is lazy, so nothing has been decoded yet
             probs = dict(info.all_language_probs or [])
-            language = max(config.ALLOWED_LANGUAGES, key=lambda l: probs.get(l, 0))
+            language = max(config.ALLOWED_LANGUAGES, key=lambda l: probs.get(l, 0) + (0.2 if l == "hi" else 0))
             prob = probs.get(language, 0)
             segments, _ = model.transcribe(audio, language=language, **options)
         # Drop text Whisper invented from noise

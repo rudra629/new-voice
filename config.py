@@ -6,6 +6,7 @@ DB_CALIBRATION_OFFSET = 94.0 # Converts dBFS to approximate dB SPL
 SAMPLE_RATE = 16000
 CHUNK_SECONDS = 0.1
 PRE_ROLL_SECONDS = 1.5       # Audio kept from BEFORE the threshold was crossed
+NOISE_MARGIN_DB = 8.0        # A shout must be this much louder than the room's own noise
 END_SILENCE_SECONDS = 1.0    # Stop recording after this much quiet
 MIN_RECORD_SECONDS = 2.0
 MAX_RECORD_SECONDS = 12.0
