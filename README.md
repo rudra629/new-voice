@@ -21,7 +21,7 @@ it does the listening. Port 8001 leaves 8000 free for the ResQ Django backend.
 1. Chrome's built-in speech recognition turns speech into text. No model to download or train.
    It needs internet, and Chrome sends the audio to Google to recognise it.
 2. Python measures loudness, so only loud speech counts.
-3. Hardcoded words in `hotwords.py` (22 kinds of emergency, natural and man-made, in 13 languages)
+3. Hardcoded words in `hotwords.py` (23 kinds of emergency, natural and man-made, in 13 languages)
    and places in `places.py` (all states, major cities, detailed Mumbai) decide the alert.
 
 Chrome recognises one language at a time: pick it on the page. Hindi also covers Hinglish and Urdu.
