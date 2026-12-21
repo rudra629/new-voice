@@ -13,27 +13,23 @@ pip install -r requirements.txt
 uvicorn app:app --port 8001
 ```
 
-Open http://localhost:8001. The first start downloads the Whisper model (about 1.6 GB, once);
-the website opens only after that finishes.
-You can use the "Test without mic" box straight away. Port 8001 leaves 8000 free for the ResQ Django backend.
+Open http://127.0.0.1:8001 in **Google Chrome** and allow the microphone. Keep that one tab open:
+it does the listening. Port 8001 leaves 8000 free for the ResQ Django backend.
 
-## Speech engine
+## How it works
 
-| Setup | How |
-|---|---|
-| Local Whisper large-v3-turbo (default, free, offline) | nothing to set; an NVIDIA GPU is used automatically |
-| Local, slow laptop | set `WHISPER_MODEL=small` (faster, less accurate) |
-| ElevenLabs Scribe (paid cloud API; audio leaves the machine) | set `ELEVENLABS_API_KEY=...`; falls back to Whisper on failure |
+1. Chrome's built-in speech recognition turns speech into text. No model to download or train.
+   It needs internet, and Chrome sends the audio to Google to recognise it.
+2. Python measures loudness, so only loud speech counts.
+3. Hardcoded words in `understanding.py` and places in `places.py` decide the alert.
 
-PowerShell: `$env:ELEVENLABS_API_KEY="..."` - never commit the key.
-
-If the terminal says the GPU cannot be used, run `pip install -r requirements-gpu.txt` and restart.
-The app works on the CPU without it, only slower.
+Chrome listens on the default input device in Windows sound settings.
+Optional: set `ELEVENLABS_API_KEY` to use ElevenLabs Scribe (paid) instead of Chrome.
 
 ## Customise
 
 - `places.py`: suburbs and localities it knows. Add your own.
-- `config.py` -> `PRIORITY_AREAS`: place names the speech model should expect.
+- `config.py` -> `PRIORITY_AREAS`: place names for ElevenLabs.
 - `understanding.py` -> `INCIDENTS`, `HELP`: emergency words.
 - `config.py` -> `SEND_WEBHOOK_ON_APPROVE_ONLY = False`: send alerts without human approval.
 

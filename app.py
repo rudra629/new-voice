@@ -30,9 +30,6 @@ detector = DistressVoiceDetector(on_alert_callback=handle_new_alert)
 
 @app.on_event("startup")
 def startup_event():
-    # The port only opens after this returns, so the page never appears before the model is ready
-    if not config.ELEVENLABS_API_KEY:
-        detector.stt.load()
     detector.start()
 
 class ThresholdUpdate(BaseModel):
@@ -40,6 +37,15 @@ class ThresholdUpdate(BaseModel):
 
 class TestText(BaseModel):
     text: str
+
+class Heard(BaseModel):
+    options: list[str]
+    language: str = "hi-IN"
+
+@app.post("/api/heard")
+def heard(data: Heard):
+    """Text recognised by Chrome on the dashboard."""
+    return {"alert": detector.heard_in_browser(data.options, data.language)}
 
 @app.post("/api/test")
 def test_text(data: TestText):
@@ -56,7 +62,8 @@ def get_status():
         "last_heard": detector.last_heard,
         "last_seconds": detector.last_seconds,
         "has_clip": detector.last_clip is not None,
-        "engine": f"{detector.engine_state} {getattr(detector.stt, 'info', '')}".strip(),
+        "engine": detector.engine_state if config.ELEVENLABS_API_KEY else "chrome",
+        "language": config.SPEECH_LANGUAGE,
         "mic": detector.mic_name,
         "noise_floor": round(detector.noise_floor, 1),
         "trigger_db": detector.trigger_db,
@@ -135,11 +142,17 @@ def dashboard():
         <label>Decibel Threshold: <b id="threshVal">68</b> dB</label><br>
         <input type="range" id="slider" min="40" max="100" value="68" style="width:100%" onchange="setThreshold(this.value)">
         <div>Room noise: <b id="noise">-</b> dB | Records above: <b id="trigger">-</b> dB</div>
-        <div>Speech model: <b id="engine">-</b></div>
-        <div>Mic: <select id="mic" onchange="setMic(this.value)"><option value="">System default</option></select>
+        <div>Speech recognition: <b id="engine">-</b>
+          <select id="lang" onchange="restartListening()">
+            <option value="hi-IN">Hindi / Hinglish</option><option value="mr-IN">Marathi</option>
+            <option value="en-IN">English</option><option value="gu-IN">Gujarati</option>
+          </select>
+          <button onclick="startListening()">Start listening</button></div>
+        <div>Hearing now: <i id="live">-</i></div>
+        <div>Loudness mic: <select id="mic" onchange="setMic(this.value)"><option value="">System default</option></select>
           <small id="micName"></small></div>
         <div>Last heard: <i id="heard">-</i> <small id="took"></small>
-          <button onclick="new Audio('/api/last-clip.wav?t=' + Date.now()).play()">Play last recording</button></div><br>
+          <button id="play" style="display:none" onclick="new Audio('/api/last-clip.wav?t=' + Date.now()).play()">Play last recording</button></div><br>
         <form onsubmit="testAlert(event)">
           <input id="testText" value="bachao help aag lagi hai kandivali mein">
           <button>Test without mic</button>
@@ -157,6 +170,50 @@ def dashboard():
           });
         }
         const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+        // ---- Chrome speech recognition ----
+        const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+        let ready = false, useChrome = false, rec = null, wanted = false, speechState = 'off';
+        const PROBLEMS = {
+          'not-allowed': 'BLOCKED - allow the microphone (icon left of the address), then press Start',
+          'service-not-allowed': 'BLOCKED - open this page in Google Chrome',
+          'audio-capture': 'NO MIC - check the Windows input device, then press Start',
+          'network': 'NO INTERNET - speech recognition needs it, retrying',
+        };
+        function startListening() {
+          if (!useChrome) return;
+          if (!Speech) { speechState = 'NOT SUPPORTED - open this page in Google Chrome'; return; }
+          wanted = true;
+          if (rec) return;
+          const r = rec = new Speech();
+          r.lang = document.getElementById('lang').value;
+          r.continuous = true;
+          r.interimResults = true;
+          r.maxAlternatives = 5;
+          let delay = 200;
+          r.onstart = () => { speechState = 'listening'; };
+          r.onresult = e => {
+            let live = '';
+            for (let i = e.resultIndex; i < e.results.length; i++) {
+              const result = e.results[i];
+              if (result.isFinal) {
+                fetch('/api/heard', {
+                  method: 'POST', headers: {'Content-Type': 'application/json'},
+                  body: JSON.stringify({options: Array.from(result, a => a.transcript), language: r.lang})
+                }).then(poll);
+              } else live += result[0].transcript;
+            }
+            document.getElementById('live').innerText = live || '-';
+          };
+          r.onerror = e => {
+            if (PROBLEMS[e.error]) speechState = PROBLEMS[e.error];
+            if (e.error === 'network') delay = 3000;
+            else if (PROBLEMS[e.error]) wanted = false;
+          };
+          // Chrome stops by itself after a while; carry on until told otherwise
+          r.onend = () => { rec = null; if (wanted) setTimeout(startListening, delay); };
+          r.start();
+        }
+        function restartListening() { if (rec) rec.stop(); else startListening(); }
         async function setMic(id) {
           await fetch('/api/mic', {
             method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -184,7 +241,14 @@ def dashboard():
           document.getElementById('status').innerText = data.status;
           document.getElementById('noise').innerText = data.noise_floor;
           document.getElementById('trigger').innerText = data.trigger_db;
-          document.getElementById('engine').innerText = data.engine;
+          if (!ready) {
+            ready = true;
+            useChrome = data.engine === 'chrome';
+            document.getElementById('lang').value = data.language;
+            if (useChrome) startListening();
+          }
+          document.getElementById('engine').innerText = useChrome ? speechState : data.engine;
+          document.getElementById('play').style.display = data.has_clip ? '' : 'none';
           document.getElementById('micName').innerText = 'in use: ' + data.mic;
           document.getElementById('took').innerText = data.last_seconds ? `(took ${data.last_seconds}s)` : '';
           document.getElementById('heard').innerText = data.last_heard || '-';

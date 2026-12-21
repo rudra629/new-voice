@@ -25,6 +25,7 @@ class DistressVoiceDetector:
         self._mic_changed = False
         self.last_clip = None
         self.last_seconds = 0.0
+        self._last_loud = 0.0
         self.noise_floor = 0.0
         self._levels = deque(maxlen=int(10 / config.CHUNK_SECONDS))
         self._clips = queue.Queue(maxsize=3)
@@ -58,6 +59,11 @@ class DistressVoiceDetector:
         until the person stops talking, so neither 'bachao' nor the place name is cut off."""
         db = self.current_db = self._calculate_db(chunk)
         self._levels.append(db)
+        if db >= self.trigger_db:
+            self._last_loud = time.time()
+        if not config.ELEVENLABS_API_KEY:         # Chrome does the listening; only measure loudness
+            self.noise_floor = float(np.percentile(self._levels, 20))
+            return
         if self._clip is None:
             self.noise_floor = float(np.percentile(self._levels, 20))
             self._pre.append(chunk)
@@ -131,15 +137,8 @@ class DistressVoiceDetector:
 
     # ------------------------------------------------------------ analysis
     def _analyze_loop(self):
-        # Listening continues in the other thread while this one works
-        if not config.ELEVENLABS_API_KEY:
-            self.engine_state = "loading"
-            try:
-                self.stt.load()
-            except Exception as e:
-                self.stt_error = f"Speech model failed to load: {e}"
-                print(f"[STT ERROR] {self.stt_error}")
-        self.engine_state = "failed" if self.stt_error else "ready"
+        # Only used with ElevenLabs. Listening continues in the other thread meanwhile.
+        self.engine_state = "ready"
         self._idle()
         while self.is_running:
             try:
@@ -159,6 +158,24 @@ class DistressVoiceDetector:
                 self.stt_error, self.engine_state = f"Speech recognition error: {e}", "failed"
                 print(f"[STT ERROR] {e}")
             self._idle()
+
+    def heard_in_browser(self, options: list[str], language: str):
+        """Chrome sends its best few guesses; use the one that makes most sense."""
+        options = [o.strip() for o in options if o.strip()][:5]
+        if not options:
+            return None
+
+        def score(text):
+            u = understand(text)
+            return (u["is_emergency"], u["location_match"] == "known", bool(u["location"]))
+        text = max(options, key=score)            # ties keep Chrome's first choice
+        # The loudness rule applies only while the loudness meter itself works
+        if not self.mic_error and time.time() - self._last_loud > config.LOUD_WINDOW_SECONDS:
+            self.last_heard = f"{text} (ignored: below {self.trigger_db} dB)"
+            return None
+        peak = max(self._levels, default=0.0)
+        print(f"[HEARD] {text!r} (chrome, {peak} dB)")
+        return self.process_text(text, peak, {"language": language, "language_prob": 0, "engine": "chrome"})
 
     def process_text(self, text: str, peak_db: float = 0.0, heard: dict | None = None):
         """Transcript -> alert. Returns the new/updated alert, or None."""
@@ -219,7 +236,9 @@ class DistressVoiceDetector:
     def start(self):
         if not self.is_running:
             self.is_running = True
-            threading.Thread(target=self._analyze_loop, daemon=True).start()
+            self._idle()
+            if config.ELEVENLABS_API_KEY:
+                threading.Thread(target=self._analyze_loop, daemon=True).start()
             threading.Thread(target=self._listen_loop, daemon=True).start()
 
     def stop(self):

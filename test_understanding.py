@@ -64,7 +64,24 @@ def test_followup_location_joins_the_same_alert():
     assert len(alerts) == 2
 
 
+def test_browser_speech():
+    alerts = []
+    d = DistressVoiceDetector(alerts.append, stt=object())
+    n = int(config.SAMPLE_RATE * config.CHUNK_SECONDS)
+    noise = np.random.default_rng(0).standard_normal(n).astype(np.float32)
+    for _ in range(50):
+        d.feed(noise * 0.003)
+    said = ["भाई में आग लगी", "कांदिवली में आग लगी"]      # Chrome's guesses, best one second
+    assert d.heard_in_browser(said, "hi-IN") is None      # room is quiet: not a shout
+    for _ in range(20):
+        d.feed(noise * 0.1)
+    d.heard_in_browser(said, "hi-IN")
+    assert [(a["incident_type"], a["location"]) for a in alerts] == [("FIRE", "Kandivali")]
+    assert d._clips.empty()
+
+
 def test_recorder_keeps_whole_sentence():
+    config.ELEVENLABS_API_KEY = "test"                    # clips are only recorded for ElevenLabs
     d = DistressVoiceDetector(lambda a: None, stt=object())
     n = int(config.SAMPLE_RATE * config.CHUNK_SECONDS)
     tone = np.sin(np.arange(n) * 0.2).astype(np.float32)
@@ -78,10 +95,12 @@ def test_recorder_keeps_whole_sentence():
     longest = config.PRE_ROLL_SECONDS + config.MAX_RECORD_SECONDS + 0.2
     assert all(len(c) <= config.SAMPLE_RATE * longest for c in clips)
     voiced = sum(np.sum(np.abs(c) > 0.01) for c in clips)
+    config.ELEVENLABS_API_KEY = ""
     assert voiced > config.SAMPLE_RATE * 5.5 * 0.8
 
 
 def test_noisy_room():
+    config.ELEVENLABS_API_KEY = "test"
     d = DistressVoiceDetector(lambda a: None, stt=object())
     rng = np.random.default_rng(0)
     n = int(config.SAMPLE_RATE * config.CHUNK_SECONDS)
@@ -100,6 +119,7 @@ def test_noisy_room():
     play(55, 3)
     assert d._clips.qsize() == 1
     clip, _ = d._clips.get()
+    config.ELEVENLABS_API_KEY = ""
     assert 4 < len(clip) / config.SAMPLE_RATE < 7, len(clip) / config.SAMPLE_RATE
 
 
