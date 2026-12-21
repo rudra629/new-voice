@@ -1,105 +1,177 @@
-import time
+import queue
 import threading
+import time
+from collections import deque
+
 import numpy as np
-import sounddevice as sd
-from faster_whisper import WhisperModel
+
 import config
+from stt import SpeechToText
+from understanding import LABELS, understand
+
 
 class DistressVoiceDetector:
-    def __init__(self, on_alert_callback):
+    def __init__(self, on_alert_callback, stt=None):
         self.on_alert = on_alert_callback
+        self.stt = stt or SpeechToText()
         self.db_threshold = config.DEFAULT_DB_THRESHOLD
         self.current_db = 0.0
         self.is_running = False
-        self.status = "Loading Whisper model..."
+        self.status = "Starting..."
+        self.last_heard = ""
+        self.mic_error = self.stt_error = ""
+        self._clips = queue.Queue(maxsize=8)
+        self._last_alert = None
+        self._last_time = 0.0
+        self._lock = threading.Lock()
+        self._reset_recorder()
 
-        print(f"[INIT] Loading Faster-Whisper ({config.WHISPER_MODEL_SIZE}) on {config.DEVICE}...")
-        self.model = WhisperModel(
-            config.WHISPER_MODEL_SIZE,
-            device=config.DEVICE,
-            compute_type=config.COMPUTE_TYPE
-        )
-        self.status = "Listening"
-        print("[INIT] Model ready.")
+    @staticmethod
+    def _calculate_db(chunk: np.ndarray) -> float:
+        rms = np.sqrt(np.mean(np.square(chunk)))
+        return float(round(max(0.0, 20 * np.log10(rms + 1e-6) + config.DB_CALIBRATION_OFFSET), 1))
 
-    def _calculate_db(self, audio_chunk: np.ndarray) -> float:
-        rms = np.sqrt(np.mean(np.square(audio_chunk)))
-        dbfs = 20 * np.log10(rms + 1e-6)
-        return float(round(max(0.0, float(dbfs) + config.DB_CALIBRATION_OFFSET), 1))
+    def _idle(self):
+        """Never claims to be listening while the mic or the speech model is broken."""
+        self.status = self.mic_error or self.stt_error or "Listening"
 
-    def _match_hotwords(self, text: str) -> list[str]:
-        text_lower = text.lower()
-        return [word for word in config.HOTWORDS if word in text_lower]
+    # ------------------------------------------------------------ recording
+    def _reset_recorder(self):
+        self._pre = deque(maxlen=int(config.PRE_ROLL_SECONDS / config.CHUNK_SECONDS))
+        self._clip, self._peak, self._quiet, self._recorded = None, 0.0, 0.0, 0.0
 
-    def _analyze_audio(self, audio: np.ndarray, peak_db: float):
-        self.status = "Analyzing speech..."
-        audio = audio.flatten().astype(np.float32)
+    def feed(self, chunk: np.ndarray):
+        """One microphone chunk. Keeps the audio from just before the shout, and records
+        until the person stops talking, so neither 'bachao' nor the place name is cut off."""
+        db = self.current_db = self._calculate_db(chunk)
+        if self._clip is None:
+            self._pre.append(chunk)
+            if db >= self.db_threshold:
+                self._clip, self._peak, self._quiet, self._recorded = list(self._pre), db, 0.0, 0.0
+                self.status = f"Recording ({db} dB)..."
+            return
+        self._clip.append(chunk)
+        self._peak = max(self._peak, db)
+        self._recorded += config.CHUNK_SECONDS
+        # People trail off after shouting, so "quiet" is well below the trigger level
+        quiet_level = min(self.db_threshold - 10, self._peak - 15)
+        self._quiet = self._quiet + config.CHUNK_SECONDS if db < quiet_level else 0.0
+        ended = self._quiet >= config.END_SILENCE_SECONDS and self._recorded >= config.MIN_RECORD_SECONDS
+        if ended or self._recorded >= config.MAX_RECORD_SECONDS:
+            clip, peak = np.concatenate(self._clip), self._peak
+            self._reset_recorder()
+            self.status = "Analyzing speech..."
+            try:
+                self._clips.put_nowait((clip, peak))
+            except queue.Full:
+                print("[WARN] Speech recognition is falling behind; clip dropped")
 
-        # 1. Translate ANY language -> English (ensures universal language support)
-        segments_en, info = self.model.transcribe(
-            audio,
-            task="translate",
-            beam_size=2,
-            vad_filter=True
-        )
-        translated_text = " ".join(seg.text.strip() for seg in segments_en).strip()
+    def _listen_loop(self):
+        size = int(config.SAMPLE_RATE * config.CHUNK_SECONDS)
+        while self.is_running:
+            try:
+                import sounddevice as sd
+                with sd.InputStream(samplerate=config.SAMPLE_RATE, channels=1, dtype="float32",
+                                    blocksize=size) as mic:
+                    if self.mic_error:
+                        self.mic_error = ""
+                        self._idle()
+                    while self.is_running:
+                        data, _ = mic.read(size)
+                        self.feed(data[:, 0].copy())
+            except Exception as e:
+                self.mic_error = f"Microphone error: {e}"
+                self._idle()
+                print(f"[MIC ERROR] {e} - retrying in 3s")
+                time.sleep(3)
 
-        # 2. If non-English, also check native transcription for regional hotwords (e.g., "bachao")
-        native_text = ""
-        if info.language != "en":
-            segments_native, _ = self.model.transcribe(
-                audio,
-                task="transcribe",
-                language=info.language,
-                beam_size=1,
-                vad_filter=True
-            )
-            native_text = " ".join(seg.text.strip() for seg in segments_native).strip()
+    # ------------------------------------------------------------ analysis
+    def _analyze_loop(self):
+        # Listening continues in the other thread while this one works
+        if not config.ELEVENLABS_API_KEY:
+            self.status = "Loading speech model..."
+            try:
+                self.stt.load()
+            except Exception as e:
+                self.stt_error = f"Speech model failed to load: {e}"
+                print(f"[STT ERROR] {self.stt_error}")
+        self._idle()
+        while self.is_running:
+            try:
+                clip, peak = self._clips.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                started = time.time()
+                heard = self.stt.transcribe(clip)
+                print(f"[HEARD] {heard['text']!r} ({heard['engine']}, {time.time() - started:.1f}s)")
+                self.process_text(heard["text"], peak, heard)
+                self.stt_error = ""
+            except Exception as e:
+                self.stt_error = f"Speech recognition error: {e}"
+                print(f"[STT ERROR] {e}")
+            self._idle()
 
-        combined_text = f"{translated_text} {native_text}".strip()
-        matched = self._match_hotwords(combined_text)
-
-        if matched:
-            alert_payload = {
+    def process_text(self, text: str, peak_db: float = 0.0, heard: dict | None = None):
+        """Transcript -> alert. Returns the new/updated alert, or None."""
+        heard = heard or {"language": "?", "language_prob": 0, "engine": "typed"}
+        self.last_heard = text
+        u = understand(text)
+        with self._lock:
+            last = self._last_alert
+            recent = (last and last["status"] == "PENDING_HUMAN_APPROVAL"
+                      and time.time() - self._last_time < config.MERGE_WINDOW_SECONDS)
+            # "Bachao aag lagi hai!" ... "Samta Nagar mein!" -> one alert, now with a location
+            if recent and (u["is_emergency"] or (u["location_match"] == "known" and not last["location"])):
+                same_place = not u["location"] or not last["location"] or u["location"] == last["location"]
+                same_type = (not u["is_emergency"] or u["incident_type"] == last["incident_type"]
+                             or "GENERAL_HELP" in (u["incident_type"], last["incident_type"]))
+                if same_place and same_type:
+                    return self._merge(last, u, text, peak_db)
+            if not u["is_emergency"]:
+                print(f"[IGNORED] No emergency in: {text!r}")
+                return None
+            alert = {
                 "id": int(time.time() * 1000),
                 "timestamp": time.strftime("%H:%M:%S"),
                 "peak_db": peak_db,
                 "threshold_db": self.db_threshold,
-                "detected_language": info.language,
-                "language_prob": round(info.language_probability, 2),
-                "translated_text": translated_text,
-                "native_text": native_text,
-                "matched_hotwords": matched,
-                "status": "PENDING_HUMAN_APPROVAL"
+                "detected_language": heard["language"],
+                "language_prob": heard["language_prob"],
+                "engine": heard["engine"],
+                "translated_text": u["summary"],
+                "native_text": text,
+                "report_count": 1,
+                "status": "PENDING_HUMAN_APPROVAL",
+                **{k: v for k, v in u.items() if k != "is_emergency"},
             }
-            print(f"[ALERT TRIGGERED] {alert_payload}")
-            self.on_alert(alert_payload)
-        else:
-            print(f"[IGNORED] Loud ({peak_db} dB) but no hotword: '{combined_text}'")
+            self._last_alert, self._last_time = alert, time.time()
+        print(f"[ALERT] {alert['summary']}")
+        self.on_alert(alert)
+        return alert
 
-        self.status = "Listening"
-
-    def _listen_loop(self):
-        chunk_samples = int(config.SAMPLE_RATE * 0.25)  # Check dB every 250ms
-        record_samples = int(config.SAMPLE_RATE * config.RECORD_SECONDS)
-
-        while self.is_running:
-            audio_probe = sd.rec(chunk_samples, samplerate=config.SAMPLE_RATE, channels=1, dtype="float32")
-            sd.wait()
-            db = self._calculate_db(audio_probe)
-            self.current_db = db
-
-            if db >= self.db_threshold:
-                print(f"[THRESHOLD CROSSED] {db} dB >= {self.db_threshold} dB. Recording {config.RECORD_SECONDS}s...")
-                self.status = f"Recording ({db} dB)..."
-                full_audio = sd.rec(record_samples, samplerate=config.SAMPLE_RATE, channels=1, dtype="float32")
-                sd.wait()
-                peak_db = max(db, self._calculate_db(full_audio))
-                self._analyze_audio(full_audio, peak_db)
+    def _merge(self, alert, u, text, peak_db):
+        if u["incident_type"] and alert["incident_type"] == "GENERAL_HELP":
+            alert["incident_type"], alert["incident_types"] = u["incident_type"], u["incident_types"]
+        if u["location"] and not alert["location"]:
+            for k in ("location", "location_match", "maps_url"):
+                alert[k] = u[k]
+        alert["matched_hotwords"] = sorted({*alert["matched_hotwords"], *u["matched_hotwords"]})
+        alert["native_text"] += " | " + text
+        alert["peak_db"] = max(alert["peak_db"], peak_db)
+        alert["report_count"] += 1
+        alert["severity"] = "HIGH"
+        where = f"reported in {alert['location']}" if alert["location"] else "reported, location not stated"
+        alert["summary"] = " + ".join(LABELS[t] for t in alert["incident_types"]) + " " + where
+        alert["translated_text"] = alert["summary"]
+        self._last_time = time.time()
+        print(f"[ALERT UPDATED] {alert['summary']}")
+        return alert
 
     def start(self):
         if not self.is_running:
             self.is_running = True
+            threading.Thread(target=self._analyze_loop, daemon=True).start()
             threading.Thread(target=self._listen_loop, daemon=True).start()
 
     def stop(self):

@@ -1,0 +1,86 @@
+"""Speech-to-text: ElevenLabs Scribe when a key is set, otherwise local Whisper."""
+import re
+import threading
+
+import numpy as np
+import requests
+
+import config
+
+
+class SpeechToText:
+    def __init__(self):
+        self._whisper = None
+        self._lock = threading.Lock()
+
+    def load(self):
+        """Loads local Whisper once (first run downloads the ready-made model)."""
+        with self._lock:
+            if self._whisper is None:
+                import ctranslate2
+                from faster_whisper import WhisperModel
+                device = config.DEVICE
+                if device == "auto":
+                    device = "cuda" if ctranslate2.get_cuda_device_count() else "cpu"
+                compute = "float16" if device == "cuda" else "int8"
+                print(f"[INIT] Loading Whisper {config.WHISPER_MODEL_SIZE} on {device} ({compute})...")
+                self._whisper = WhisperModel(config.WHISPER_MODEL_SIZE, device=device, compute_type=compute)
+                print("[INIT] Whisper ready.")
+            return self._whisper
+
+    def transcribe(self, audio: np.ndarray) -> dict:
+        peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+        if peak > 0:
+            audio = audio * (0.9 / peak)
+        if config.ELEVENLABS_API_KEY:
+            try:
+                result = self._scribe(audio)
+                if re.search(r"[\u0600-\u06ff]", result["text"]):   # Hindi written in Urdu script
+                    result = self._scribe(audio, "hi")
+                return result
+            except (requests.RequestException, ValueError, KeyError) as e:
+                print(f"[STT WARN] ElevenLabs failed, using local Whisper: {e}")
+        return self._local(audio)
+
+    def _scribe(self, audio, language=None):
+        pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+        form = [("model_id", config.ELEVENLABS_MODEL), ("file_format", "pcm_s16le_16"),
+                ("tag_audio_events", "false")]
+        form += [("keyterms", area) for area in config.PRIORITY_AREAS]
+        if language:
+            form.append(("language_code", language))
+        r = requests.post("https://api.elevenlabs.io/v1/speech-to-text",
+                          headers={"xi-api-key": config.ELEVENLABS_API_KEY}, data=form,
+                          files={"file": ("audio.pcm", pcm, "application/octet-stream")},
+                          timeout=config.ELEVENLABS_TIMEOUT)
+        if not r.ok:
+            raise ValueError(f"HTTP {r.status_code}: {r.text[:200]}")
+        d = r.json()
+        return {"text": d["text"].strip(), "language": d.get("language_code") or "?",
+                "language_prob": round(d.get("language_probability") or 0, 2), "engine": "elevenlabs"}
+
+    def _local(self, audio):
+        model = self.load()
+        options = dict(
+            beam_size=5,
+            temperature=[0.0, 0.2, 0.4],
+            vad_filter=True,
+            vad_parameters={"threshold": 0.35, "speech_pad_ms": 300},   # don't clip screams
+            condition_on_previous_text=False,
+            without_timestamps=True,
+            hotwords=", ".join(config.PRIORITY_AREAS),
+        )
+        audio = audio.astype(np.float32)
+        segments, info = model.transcribe(audio, **options)
+        language, prob = info.language, info.language_probability
+        if language not in config.ALLOWED_LANGUAGES:
+            # segments is lazy, so nothing has been decoded yet
+            probs = dict(info.all_language_probs or [])
+            language = max(config.ALLOWED_LANGUAGES, key=lambda l: probs.get(l, 0))
+            prob = probs.get(language, 0)
+            segments, _ = model.transcribe(audio, language=language, **options)
+        # Drop text Whisper invented from noise
+        text = " ".join(s.text.strip() for s in segments
+                        if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)
+                        and s.compression_ratio < 3.5)
+        return {"text": text.strip(), "language": language, "language_prob": round(prob, 2), "engine": "whisper"}

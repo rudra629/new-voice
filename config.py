@@ -1,35 +1,41 @@
-# --- DECIBEL SETTINGS (Changeable live from the Web UI too) ---
-DEFAULT_DB_THRESHOLD = 68.0  # ~60 = normal speech, ~75+ = shouting/screaming
-SAMPLE_RATE = 16000
-RECORD_SECONDS = 3.5         # Audio chunk length after dB threshold is crossed
-DB_CALIBRATION_OFFSET = 94.0 # Converts dBFS to approximate dB SPL
+import os
 
-# --- MODEL SETTINGS ---
-# Options: "tiny", "base", "small", "medium", "large-v3-turbo"
-# Use "cuda" + "float16" if you have an NVIDIA GPU, else "cpu" + "int8"
-WHISPER_MODEL_SIZE = "small"
-DEVICE = "cpu"
-COMPUTE_TYPE = "int8"    # Change to "int8" if using CPU
+# --- DECIBEL / RECORDING SETTINGS (threshold is changeable live from the Web UI) ---
+DEFAULT_DB_THRESHOLD = 68.0  # ~60 = normal speech, ~75+ = shouting/screaming
+DB_CALIBRATION_OFFSET = 94.0 # Converts dBFS to approximate dB SPL
+SAMPLE_RATE = 16000
+CHUNK_SECONDS = 0.1
+PRE_ROLL_SECONDS = 1.5       # Audio kept from BEFORE the threshold was crossed
+END_SILENCE_SECONDS = 1.0    # Stop recording after this much quiet
+MIN_RECORD_SECONDS = 2.0
+MAX_RECORD_SECONDS = 12.0
+
+# --- SPEECH-TO-TEXT ---
+# If ELEVENLABS_API_KEY is set, ElevenLabs Scribe (paid cloud API) is used first and
+# local Whisper is the fallback. Without a key everything runs locally, free, offline.
+ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
+ELEVENLABS_MODEL = os.getenv("ELEVENLABS_MODEL", "scribe_v2")
+ELEVENLABS_TIMEOUT = 10
+
+# "large-v3-turbo" is the accurate choice for Hindi/Marathi.
+# On a slow laptop CPU use "small" (faster, less accurate).
+WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL", "large-v3-turbo")
+DEVICE = os.getenv("WHISPER_DEVICE", "auto")   # auto = NVIDIA GPU if present, else CPU
+# Whisper often mistakes short Hindi shouts for Urdu/Nepali etc., so its choice is
+# limited to these languages. Add "ta", "te", "kn", "bn"... if you need them.
+ALLOWED_LANGUAGES = ["hi", "mr", "en", "gu"]
+
+# Place names the speech model should expect. Put YOUR deployment area here (max ~25).
+# Only places, never "bachao"/"aag": prompting those makes models hear them in noise.
+PRIORITY_AREAS = [
+    "Kandivali", "Samta Nagar", "Thakur Village", "Charkop", "Mahavir Nagar",
+    "Borivali", "Malad", "Goregaon", "Dahisar", "Jogeshwari", "Andheri", "Bandra",
+    "Kurla", "Ghatkopar", "Mulund", "Thane", "Kharghar", "Nerul", "Vashi", "Panvel",
+]
+
+# --- ALERT MERGING ---
+MERGE_WINDOW_SECONDS = 45    # Repeated shouts about one incident update one alert
 
 # --- BACKEND WEBHOOK (Your ResQ Django API) ---
-RESQ_WEBHOOK_URL = "http://127.0.0.1:8000/api/alerts/"
-SEND_WEBHOOK_ON_APPROVE_ONLY = True  # Keeps human in control (Hackathon requirement)
-
-# --- HARDCODED MULTILINGUAL HOTWORDS ---
-# Whisper's translate mode catches ANY language into English,
-# while these catch native/Hinglish/regional words directly.
-HOTWORDS = {
-    # English (also catches translated speech from any language)
-    "help", "save me", "emergency", "sos", "danger", "fire", "flood",
-    "drowning", "trapped", "bleeding", "attack", "stop", "please help",
-    "call police", "ambulance", "injured", "collapsed", "heatstroke",
-    # Hindi / Hinglish
-    "bachao", "bachaoo", "madad", "madad karo", "aag", "aag lagi",
-    "paani", "baadh", "khatra", "chhodo", "ruko", "police bulao",
-    "बचाओ", "मदद", "आग", "खतरा", "बाढ़",
-    # Marathi
-    "vachva", "vachava", "madat", "madat kara", "aag lagli", "dhoka",
-    "वाचवा", "मदत", "धोका",
-    # Other Indian languages (transliterated)
-    "kapathunga", "sahayam", "bachavo", "raksha"
-}
+RESQ_WEBHOOK_URL = os.getenv("RESQ_WEBHOOK_URL", "http://127.0.0.1:8000/api/alerts/")
+SEND_WEBHOOK_ON_APPROVE_ONLY = True  # Human in control (hackathon). False = send instantly

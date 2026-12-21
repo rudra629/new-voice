@@ -8,8 +8,19 @@ from detector import DistressVoiceDetector
 app = FastAPI(title="ResQ Voice AI - Human-in-the-Loop")
 alerts_queue = []
 
+def dispatch(alert: dict):
+    """Sends the alert to the ResQ backend and records whether it really arrived."""
+    try:
+        requests.post(config.RESQ_WEBHOOK_URL, json={**alert, "status": "DISPATCHED"}, timeout=3).raise_for_status()
+        alert["status"] = "DISPATCHED"
+    except requests.RequestException as e:
+        alert["status"] = "DISPATCH_FAILED"
+        print(f"[WEBHOOK WARN] Could not deliver to ResQ backend: {e}")
+
 def handle_new_alert(alert: dict):
     alerts_queue.insert(0, alert)
+    if not config.SEND_WEBHOOK_ON_APPROVE_ONLY:
+        dispatch(alert)
 
 detector = DistressVoiceDetector(on_alert_callback=handle_new_alert)
 
@@ -19,13 +30,23 @@ def startup_event():
 
 class ThresholdUpdate(BaseModel):
     db_threshold: float
-    
+
+class TestText(BaseModel):
+    text: str
+
+@app.post("/api/test")
+def test_text(data: TestText):
+    """Runs typed text through the same pipeline as the microphone."""
+    alert = detector.process_text(data.text)
+    return {"alert": alert}
+
 @app.get("/api/status")
 def get_status():
     return {
         "current_db": float(detector.current_db),
         "db_threshold": float(detector.db_threshold),
         "status": detector.status,
+        "last_heard": detector.last_heard,
         "alerts": alerts_queue[:20]
     }
 
@@ -39,11 +60,8 @@ def decide_alert(alert_id: int, action: str):
     for alert in alerts_queue:
         if alert["id"] == alert_id:
             if action == "approve":
-                alert["status"] = "DISPATCHED"
-                try:
-                    requests.post(config.RESQ_WEBHOOK_URL, json=alert, timeout=2)
-                except Exception as e:
-                    print(f"[WEBHOOK WARN] Could not reach ResQ backend: {e}")
+                if alert["status"] != "DISPATCHED":
+                    dispatch(alert)
             elif action == "dismiss":
                 alert["status"] = "DISMISSED_FALSE_ALARM"
             return alert
@@ -51,7 +69,7 @@ def decide_alert(alert_id: int, action: str):
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
-    return """
+    return r"""
     <!DOCTYPE html>
     <html>
     <head>
@@ -63,6 +81,10 @@ def dashboard():
         .meter-fill { height: 100%; background: #22c55e; transition: width 0.2s; }
         .alert { border-left: 5px solid #ef4444; background: #1e293b; padding: 15px; border-radius: 8px; margin-bottom: 12px; }
         .alert.DISPATCHED { border-color: #22c55e; }
+        .alert.DISPATCH_FAILED { border-color: #f59e0b; }
+        .alert h3 { margin: 6px 0; font-size: 22px; }
+        a { color: #7dd3fc; }
+        #testText { width: 70%; padding: 8px; border-radius: 6px; border: none; }
         .alert.DISMISSED_FALSE_ALARM { border-color: #64748b; opacity: 0.6; }
         button { padding: 8px 14px; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; margin-right: 8px; }
         .approve { background: #ef4444; color: white; }
@@ -76,6 +98,11 @@ def dashboard():
         <div class="meter-bg"><div id="bar" class="meter-fill" style="width:0%"></div></div>
         <label>Decibel Threshold: <b id="threshVal">68</b> dB</label><br>
         <input type="range" id="slider" min="40" max="100" value="68" style="width:100%" onchange="setThreshold(this.value)">
+        <div>Last heard: <i id="heard">-</i></div><br>
+        <form onsubmit="testAlert(event)">
+          <input id="testText" value="bachao help aag lagi hai kandivali mein">
+          <button>Test without mic</button>
+        </form>
       </div>
       <h2>Human-in-the-Loop Alert Queue</h2>
       <div id="alerts"></div>
@@ -88,6 +115,15 @@ def dashboard():
             body: JSON.stringify({db_threshold: parseFloat(val)})
           });
         }
+        const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+        async function testAlert(e) {
+          e.preventDefault();
+          await fetch('/api/test', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({text: document.getElementById('testText').value})
+          });
+          poll();
+        }
         async function decide(id, action) {
           await fetch(`/api/alerts/${id}/${action}`, {method: 'POST'});
           poll();
@@ -96,6 +132,7 @@ def dashboard():
           const res = await fetch('/api/status');
           const data = await res.json();
           document.getElementById('status').innerText = data.status;
+          document.getElementById('heard').innerText = data.last_heard || '-';
           document.getElementById('db').innerText = data.current_db;
           document.getElementById('threshVal').innerText = data.db_threshold;
           document.getElementById('slider').value = data.db_threshold;
@@ -105,11 +142,14 @@ def dashboard():
 
           document.getElementById('alerts').innerHTML = data.alerts.map(a => `
             <div class="alert ${a.status}">
-              <b>[${a.timestamp}] ${a.status}</b> | Peak: <b>${a.peak_db} dB</b> | Lang: <b>${a.detected_language}</b><br>
-              Hotwords: <b>${a.matched_hotwords.join(', ')}</b><br>
-              English: "${a.translated_text}" ${a.native_text ? `| Native: "${a.native_text}"` : ''}<br><br>
-              ${a.status === 'PENDING_HUMAN_APPROVAL' ? `
-                <button class="approve" onclick="decide(${a.id}, 'approve')">Approve & Dispatch SOS</button>
+              <b>[${a.timestamp}] ${a.status}</b> | Severity: <b>${a.severity}</b>${a.report_count > 1 ? ` | Heard ${a.report_count} times` : ''}
+              <h3>${esc(a.incident_types.join(' + ').replaceAll('_', ' '))}</h3>
+              Location: <b>${a.location ? `<a href="${esc(a.maps_url)}" target="_blank">${esc(a.location)}</a>` : 'Not stated'}</b>
+              ${a.location_match === 'unlisted' ? '(not in known places, please verify)' : ''}<br>
+              Heard: "${esc(a.native_text)}"<br>
+              <small>Peak ${a.peak_db} dB | ${esc(a.detected_language)} | ${esc(a.engine)} | ${esc(a.matched_hotwords.join(', '))}</small><br><br>
+              ${['PENDING_HUMAN_APPROVAL', 'DISPATCH_FAILED'].includes(a.status) ? `
+                <button class="approve" onclick="decide(${a.id}, 'approve')">${a.status === 'DISPATCH_FAILED' ? 'Retry Dispatch' : 'Approve & Dispatch SOS'}</button>
                 <button class="dismiss" onclick="decide(${a.id}, 'dismiss')">Dismiss False Alarm</button>
               ` : ''}
             </div>
