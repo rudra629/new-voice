@@ -22,6 +22,7 @@ _SIGN = dict(zip("ािीुूृेैोौॅॉॆॊ", "aa i ii u uu ri 
 _ODD = {"ൺ": "ण्", "ൻ": "न्", "ർ": "र्", "ൽ": "ल्", "ൾ": "ळ्", "ൿ": "क्", "ੰ": "ं", "ੱ": "", "ৰ": "र", "ৱ": "व", "ৎ": "त्", "ୱ": "व", "ஃ": ""}
 
 
+@lru_cache(maxsize=20000)
 def romanize(text: str) -> str:
     """Any major Indian script -> rough Latin. The Unicode blocks of Indian scripts
     are laid out in parallel, so each is mapped onto Devanagari first."""
@@ -74,15 +75,19 @@ def tokenize(text: str):
     return [(w, k) for w, k in pairs if k]
 
 
+@lru_cache(maxsize=200000)
 def _close(a: str, b: str, cutoff: float) -> bool:
     if a == b:
         return True
     if min(len(a), len(b)) < 5 or a[0] != b[0]:   # short words must match exactly
         return False
+    if 2 * min(len(a), len(b)) < cutoff * (len(a) + len(b)):   # lengths alone rule it out
+        return False
     return SequenceMatcher(None, a, b).ratio() >= cutoff
 
 
 # ---------------------------------------------------------------- incidents (words: hotwords.py)
+@lru_cache(maxsize=20000)
 def _script(word: str) -> str:
     """'main' for Latin/Devanagari, otherwise the script block, so that a short Tamil
     word is never compared with a Hindi word that happens to sound alike."""
@@ -92,6 +97,7 @@ def _script(word: str) -> str:
     return "main"
 
 
+@lru_cache(maxsize=20000)
 def _plain(word: str) -> str:
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", word)).lower().strip("\u200c\u200d")
 
@@ -114,6 +120,7 @@ def _compile(entries: str):
     return out
 
 
+@lru_cache(maxsize=200000)
 def _word_hit(token, part) -> bool:
     (word, key), (mode, want, script) = token, part
     if mode == "=":
@@ -185,6 +192,7 @@ _HOME = {str(block >> 7): states for block, states in {
     0xC80: ("Karnataka",), 0xD00: ("Kerala",)}.items()}
 
 
+@lru_cache(maxsize=200000)
 def _place_hit(joined, alias, script, kind):
     """0 = no match, 1 = perfect"""
     if script == str(0xB80 >> 7):
@@ -306,6 +314,11 @@ def _words_before(tokens, i, blocked, most=2):
 
 # ---------------------------------------------------------------- public API
 def understand(text: str) -> dict:
+    return dict(_understand(text))
+
+
+@lru_cache(maxsize=500)
+def _understand(text: str) -> dict:
     tokens = tokenize(text)
     keys = [k for _, k in tokens]
     help_hits = _find(tokens, _HELP)

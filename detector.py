@@ -160,7 +160,7 @@ class DistressVoiceDetector:
                 print(f"[STT ERROR] {e}")
             self._idle()
 
-    def heard_in_browser(self, options: list[str], language: str):
+    def heard_in_browser(self, options: list[str], language: str, final: bool = True, utterance: str = ""):
         """Chrome sends its best few guesses; use the one that makes most sense."""
         options = [o.strip() for o in options if o.strip()][:5]
         if not options:
@@ -170,21 +170,28 @@ class DistressVoiceDetector:
             u = understand(text)
             return (u["is_emergency"], u["location_match"] == "known", bool(u["location"]))
         text = max(options, key=score)            # ties keep Chrome's first choice
+        if not final and not score(text)[0]:
+            return None                           # still talking, nothing alarming so far
         # The loudness rule applies only while the loudness meter itself works
         if not self.mic_error and time.time() - self._last_loud > config.LOUD_WINDOW_SECONDS:
-            self.last_heard = f"{text} (ignored: below {self.trigger_db} dB)"
+            if final:
+                self.last_heard = f"{text} (ignored: below {self.trigger_db} dB)"
             return None
         peak = max(self._levels, default=0.0)
         print(f"[HEARD] {text!r} (chrome, {peak} dB)")
-        return self.process_text(text, peak, {"language": language, "language_prob": 0, "engine": "chrome"})
+        return self.process_text(text, peak, {"language": language, "language_prob": 0, "engine": "chrome"},
+                                 utterance)
 
-    def process_text(self, text: str, peak_db: float = 0.0, heard: dict | None = None):
+    def process_text(self, text: str, peak_db: float = 0.0, heard: dict | None = None,
+                     utterance: str = ""):
         """Transcript -> alert. Returns the new/updated alert, or None."""
         heard = heard or {"language": "?", "language_prob": 0, "engine": "typed"}
         self.last_heard = text or "(no clear speech)"
         u = understand(text)
         with self._lock:
             last = self._last_alert
+            if utterance and last and last.get("utterance") == utterance:
+                return self._refine(last, u, text, peak_db)
             recent = (last and last["status"] == "PENDING_HUMAN_APPROVAL"
                       and time.time() - self._last_time < config.MERGE_WINDOW_SECONDS)
             # "Bachao aag lagi hai!" ... "Samta Nagar mein!" -> one alert, now with a location
@@ -193,6 +200,7 @@ class DistressVoiceDetector:
                 same_type = (not u["is_emergency"] or u["incident_type"] == last["incident_type"]
                              or "GENERAL_HELP" in (u["incident_type"], last["incident_type"]))
                 if same_place and same_type:
+                    last["utterance"], last["_before"] = utterance, last["native_text"]
                     return self._merge(last, u, text, peak_db)
             if not u["is_emergency"]:
                 print(f"[IGNORED] No emergency in: {text!r}")
@@ -208,6 +216,7 @@ class DistressVoiceDetector:
                 "translated_text": u["summary"],
                 "native_text": text,
                 "report_count": 1,
+                "utterance": utterance,
                 "status": "PENDING_HUMAN_APPROVAL",
                 **{k: v for k, v in u.items() if k != "is_emergency"},
             }
@@ -215,6 +224,29 @@ class DistressVoiceDetector:
         print(f"[ALERT] {alert['summary']}")
         self.on_alert(alert)
         return alert
+
+    def _refine(self, alert, u, text, peak_db):
+        """The same sentence, heard more completely: correct the alert instead of adding to it."""
+        before = alert.get("_before")
+        alert["native_text"] = f"{before} | {text}" if before else text
+        alert["peak_db"] = max(alert["peak_db"], peak_db)
+        if alert["status"] == "PENDING_HUMAN_APPROVAL" and not before:
+            keep = {"location", "location_match", "maps_url"} if not u["location"] else set()
+            if u["is_emergency"]:
+                alert.update({k: v for k, v in u.items() if k not in keep | {"is_emergency", "summary"}})
+            elif u["location"]:
+                alert.update({k: u[k] for k in ("location", "location_match", "maps_url")})
+        elif u["location"] and not alert["location"]:
+            alert.update({k: u[k] for k in ("location", "location_match", "maps_url")})
+        self._summarise(alert)
+        self._last_time = time.time()
+        return alert
+
+    @staticmethod
+    def _summarise(alert):
+        where = f"reported in {alert['location']}" if alert["location"] else "reported, location not stated"
+        alert["summary"] = " + ".join(LABELS[t] for t in alert["incident_types"]) + " " + where
+        alert["translated_text"] = alert["summary"]
 
     def _merge(self, alert, u, text, peak_db):
         if u["incident_type"] and alert["incident_type"] == "GENERAL_HELP":
@@ -227,9 +259,7 @@ class DistressVoiceDetector:
         alert["peak_db"] = max(alert["peak_db"], peak_db)
         alert["report_count"] += 1
         alert["severity"] = "HIGH"
-        where = f"reported in {alert['location']}" if alert["location"] else "reported, location not stated"
-        alert["summary"] = " + ".join(LABELS[t] for t in alert["incident_types"]) + " " + where
-        alert["translated_text"] = alert["summary"]
+        self._summarise(alert)
         self._last_time = time.time()
         print(f"[ALERT UPDATED] {alert['summary']}")
         return alert

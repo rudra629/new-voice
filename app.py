@@ -41,11 +41,13 @@ class TestText(BaseModel):
 class Heard(BaseModel):
     options: list[str]
     language: str = "hi-IN"
+    final: bool = True
+    utterance: str = ""
 
 @app.post("/api/heard")
 def heard(data: Heard):
     """Text recognised by Chrome on the dashboard."""
-    return {"alert": detector.heard_in_browser(data.options, data.language)}
+    return {"alert": detector.heard_in_browser(data.options, data.language, data.final, data.utterance)}
 
 @app.post("/api/test")
 def test_text(data: TestText):
@@ -155,7 +157,7 @@ def dashboard():
             <option value="kn-IN">Kannada</option>
             <option value="ml-IN">Malayalam</option>
           </select>
-          <button onclick="startListening()">Start listening</button></div>
+          <button onclick="startButton()">Start listening</button></div>
         <div>Hearing now: <i id="live">-</i></div>
         <div>Loudness mic: <select id="mic" onchange="setMic(this.value)"><option value="">System default</option></select>
           <small id="micName"></small></div>
@@ -185,13 +187,37 @@ def dashboard():
           'not-allowed': 'BLOCKED - allow the microphone (icon left of the address), then press Start',
           'service-not-allowed': 'BLOCKED - open this page in Google Chrome',
           'audio-capture': 'NO MIC - check the Windows input device, then press Start',
+          'other-tab': 'PAUSED - another ResQ tab is using the mic. Close it, or press Start here',
           'network': 'NO INTERNET - speech recognition needs it, retrying',
         };
+        const TAB = Math.random().toString(36).slice(2);
+        let session = 0, sentAt = 0, sentText = '';
+        function send(options, language, final, utterance) {
+          return fetch('/api/heard', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({options, language, final, utterance})
+          }).then(poll).catch(() => {});
+        }
+        // Chrome lets only one tab recognise speech. The newest tab wins; older ones pause.
+        const tabs = window.BroadcastChannel ? new BroadcastChannel('resq-mic') : null;
+        if (tabs) tabs.onmessage = e => {
+          if (e.data === TAB || !wanted) return;
+          wanted = false;
+          speechState = PROBLEMS['other-tab'];
+          if (rec) rec.abort();
+        };
+        function startButton() {
+          wanted = false;
+          if (rec) { const old = rec; rec = null; old.onend = null; old.abort(); }
+          setTimeout(startListening, 300);
+        }
         function startListening() {
           if (!useChrome) return;
           if (!Speech) { speechState = 'NOT SUPPORTED - open this page in Google Chrome'; return; }
+          if (tabs && !wanted) tabs.postMessage(TAB);
           wanted = true;
           if (rec) return;
+          const id = `${TAB}-${++session}`;
           const r = rec = new Speech();
           r.lang = document.getElementById('lang').value;
           r.continuous = true;
@@ -204,11 +230,16 @@ def dashboard():
             for (let i = e.resultIndex; i < e.results.length; i++) {
               const result = e.results[i];
               if (result.isFinal) {
-                fetch('/api/heard', {
-                  method: 'POST', headers: {'Content-Type': 'application/json'},
-                  body: JSON.stringify({options: Array.from(result, a => a.transcript), language: r.lang})
-                }).then(poll);
-              } else live += result[0].transcript;
+                sentText = '';
+                send(Array.from(result, a => a.transcript), r.lang, true, `${id}-${i}`);
+              } else live += (live ? ' ' : '') + result[0].transcript;
+            }
+            // Do not wait for the person to stop talking: check the words as they come
+            const now = Date.now();
+            if (live && live !== sentText && now - sentAt > 250) {
+              sentAt = now; sentText = live;
+              const first = Array.from(e.results).findIndex(x => !x.isFinal);
+              send([live], r.lang, false, `${id}-${first}`);
             }
             document.getElementById('live').innerText = live || '-';
           };
@@ -219,8 +250,12 @@ def dashboard():
             else if (PROBLEMS[e.error]) wanted = false;
           };
           // Chrome stops by itself after a while; carry on until told otherwise
-          r.onend = () => { rec = null; if (wanted) setTimeout(startListening, delay); };
-          r.start();
+          r.onend = () => {
+            if (rec === r) rec = null;
+            if (speechState === 'listening') speechState = 'restarting...';
+            if (wanted) setTimeout(startListening, delay);
+          };
+          try { r.start(); } catch (err) { rec = null; setTimeout(() => wanted && startListening(), 1000); }
         }
         function restartListening() { if (rec) rec.stop(); else startListening(); }
         async function setMic(id) {
@@ -244,7 +279,15 @@ def dashboard():
           await fetch(`/api/alerts/${id}/${action}`, {method: 'POST'});
           poll();
         }
+        let polling = false;
         async function poll() {
+          if (polling) return;                    // never pile up requests on a busy server
+          polling = true;
+          try { await refresh(); }
+          catch (err) { document.getElementById('status').innerText = 'SERVER NOT RUNNING - start it in the terminal'; }
+          finally { polling = false; }
+        }
+        async function refresh() {
           const res = await fetch('/api/status');
           const data = await res.json();
           document.getElementById('status').innerText = data.status;

@@ -119,6 +119,22 @@ def test_browser_speech():
     assert d._clips.empty()
 
 
+def test_alert_while_still_speaking():
+    alerts = []
+    d = DistressVoiceDetector(alerts.append, stt=object())
+    d._last_loud = 9e12                                   # loud
+    d.heard_in_browser(["बचाओ"], "hi-IN", False, "a-0")
+    d.heard_in_browser(["बचाओ आग लगी है"], "hi-IN", False, "a-0")
+    d.heard_in_browser(["बचाओ आग लगी है कांदिवली में"], "hi-IN", True, "a-0")
+    assert len(alerts) == 1 and alerts[0]["report_count"] == 1
+    assert (alerts[0]["incident_type"], alerts[0]["location"]) == ("FIRE", "Kandivali")
+    assert alerts[0]["native_text"] == "बचाओ आग लगी है कांदिवली में"
+    d.heard_in_browser(["आग लगी है"], "hi-IN", True, "a-1")
+    assert len(alerts) == 1 and alerts[0]["report_count"] == 2
+    d.heard_in_browser(["आज मौसम अच्छा है"], "hi-IN", False, "a-2")
+    assert len(alerts) == 1
+
+
 def test_recorder_keeps_whole_sentence():
     config.ELEVENLABS_API_KEY = "test"                    # clips are only recorded for ElevenLabs
     d = DistressVoiceDetector(lambda a: None, stt=object())
