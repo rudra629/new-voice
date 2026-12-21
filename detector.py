@@ -72,12 +72,17 @@ class DistressVoiceDetector:
         quiet_level = min(self.db_threshold - 10, self._peak - 15)
         # ...but in a noisy room "quiet" can never be lower than the room itself
         quiet_level = min(self._peak - 8, max(quiet_level, self.noise_floor + 4))
-        self._quiet = self._quiet + config.CHUNK_SECONDS if db < quiet_level else 0.0
+        # One noisy blip should not restart the count, so it steps back instead of resetting
+        step = config.CHUNK_SECONDS
+        self._quiet = self._quiet + step if db < quiet_level else max(0.0, self._quiet - 2 * step)
         ended = self._quiet >= config.END_SILENCE_SECONDS and self._recorded >= config.MIN_RECORD_SECONDS
         if ended or self._recorded >= config.MAX_RECORD_SECONDS:
             clip, peak = np.concatenate(self._clip), self._peak
+            tail = [] if ended else self._clip[-int(config.OVERLAP_SECONDS / config.CHUNK_SECONDS):]
             self._reset_recorder()
-            self.status = "Analyzing speech..."
+            self._pre.extend(tail)
+            self.status = ("Analyzing speech..." if self.engine_state in ("ready", "analyzing...")
+                           else "Waiting for the speech model to load")
             if self._clips.full():
                 try:
                     self._clips.get_nowait()
@@ -128,7 +133,7 @@ class DistressVoiceDetector:
     def _analyze_loop(self):
         # Listening continues in the other thread while this one works
         if not config.ELEVENLABS_API_KEY:
-            self.engine_state = "loading (first time downloads about 1.6 GB)"
+            self.engine_state = "loading"
             try:
                 self.stt.load()
             except Exception as e:

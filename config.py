@@ -7,9 +7,10 @@ SAMPLE_RATE = 16000
 CHUNK_SECONDS = 0.1
 PRE_ROLL_SECONDS = 1.5       # Audio kept from BEFORE the threshold was crossed
 NOISE_MARGIN_DB = 8.0        # A shout must be this much louder than the room's own noise
-END_SILENCE_SECONDS = 1.0    # Stop recording after this much quiet
-MIN_RECORD_SECONDS = 2.0
-MAX_RECORD_SECONDS = 12.0
+END_SILENCE_SECONDS = 0.8    # Process as soon as the person pauses this long
+MIN_RECORD_SECONDS = 1.5
+MAX_RECORD_SECONDS = 5.0     # Never wait longer than this; longer speech continues in a new clip
+OVERLAP_SECONDS = 1.0        # Repeated in the next clip so no word is cut in half
 
 # --- SPEECH-TO-TEXT ---
 # If ELEVENLABS_API_KEY is set, ElevenLabs Scribe (paid cloud API) is used first and
@@ -21,6 +22,8 @@ ELEVENLABS_TIMEOUT = 10
 # "large-v3-turbo" is the accurate choice for Hindi/Marathi.
 # On a slow laptop CPU use "small" (faster, less accurate).
 WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL", "large-v3-turbo")
+# Used while the main model is still downloading, so the app works straight away
+WHISPER_STARTER_MODEL = "small"
 DEVICE = os.getenv("WHISPER_DEVICE", "auto")   # auto = NVIDIA GPU if present, else CPU
 # Whisper often mistakes short Hindi shouts for Urdu/Nepali etc., so its choice is
 # limited to these languages. Add "ta", "te", "kn", "bn"... if you need them.

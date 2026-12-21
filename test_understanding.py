@@ -72,9 +72,13 @@ def test_recorder_keeps_whole_sentence():
     for level, seconds in [(1e-4, 2), (.02, .5), (.3, 3), (1e-4, .6), (.05, 2), (1e-4, 2)]:
         for _ in range(round(seconds / config.CHUNK_SECONDS)):
             d.feed(tone * level)
-    assert d._clips.qsize() == 1
-    clip, _ = d._clips.get()
-    assert np.sum(np.abs(clip) > 0.01) > config.SAMPLE_RATE * 5.5 * 0.8
+    clips = []
+    while not d._clips.empty():
+        clips.append(d._clips.get()[0])
+    longest = config.PRE_ROLL_SECONDS + config.MAX_RECORD_SECONDS + 0.2
+    assert all(len(c) <= config.SAMPLE_RATE * longest for c in clips)
+    voiced = sum(np.sum(np.abs(c) > 0.01) for c in clips)
+    assert voiced > config.SAMPLE_RATE * 5.5 * 0.8
 
 
 def test_noisy_room():

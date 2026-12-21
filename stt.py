@@ -2,6 +2,7 @@
 import os
 import re
 import threading
+from pathlib import Path
 
 import numpy as np
 import requests
@@ -11,23 +12,71 @@ import config
 
 class SpeechToText:
     def __init__(self):
-        self._whisper = None
+        self._whisper, self._name = None, ""
+        self._downloading, self._download_error = False, ""
         self._lock = threading.Lock()
 
+    @property
+    def info(self) -> str:
+        """For the dashboard: which model is in use and how the download is going."""
+        text = f"({self._name})" if self._name else ""
+        if self._downloading:
+            text += f" - better model {config.WHISPER_MODEL_SIZE} downloading: {self._downloaded_mb()} MB of about 1600"
+        elif self._download_error:
+            text += f" - {config.WHISPER_MODEL_SIZE} download failed, restart to retry"
+        return text
+
+    @staticmethod
+    def _downloaded_mb() -> int:
+        try:
+            from faster_whisper.utils import _MODELS
+            from huggingface_hub.constants import HF_HUB_CACHE
+            repo = _MODELS.get(config.WHISPER_MODEL_SIZE, config.WHISPER_MODEL_SIZE)
+            blobs = Path(HF_HUB_CACHE) / f"models--{repo.replace('/', '--')}" / "blobs"
+            return sum(f.stat().st_size for f in blobs.glob("*")) // 1_000_000
+        except OSError:
+            return 0
+
+    def _open(self, name, offline=False):
+        import ctranslate2
+        from faster_whisper import WhisperModel
+        device = config.DEVICE
+        if device == "auto":
+            device = "cuda" if ctranslate2.get_cuda_device_count() else "cpu"
+        compute = "float16" if device == "cuda" else "int8"
+        model = WhisperModel(name, device=device, compute_type=compute, local_files_only=offline,
+                             cpu_threads=max(4, (os.cpu_count() or 4) // 2))
+        print(f"[INIT] Whisper {name} ready on {device} ({compute}).")
+        return model
+
+    def _upgrade(self):
+        try:
+            model = self._open(config.WHISPER_MODEL_SIZE)
+            self._whisper, self._name = model, config.WHISPER_MODEL_SIZE
+        except Exception as e:
+            self._download_error = str(e)
+            print(f"[INIT] Could not get {config.WHISPER_MODEL_SIZE}, staying on {self._name}: {e}")
+        finally:
+            self._downloading = False
+
     def load(self):
-        """Loads local Whisper once (first run downloads the ready-made model)."""
+        """Opens the main model if it is on disk. If not, starts with the small one
+        and swaps to the main one as soon as its download finishes."""
         with self._lock:
             if self._whisper is None:
-                import ctranslate2
-                from faster_whisper import WhisperModel
-                device = config.DEVICE
-                if device == "auto":
-                    device = "cuda" if ctranslate2.get_cuda_device_count() else "cpu"
-                compute = "float16" if device == "cuda" else "int8"
-                print(f"[INIT] Loading Whisper {config.WHISPER_MODEL_SIZE} on {device} ({compute})...")
-                self._whisper = WhisperModel(config.WHISPER_MODEL_SIZE, device=device, compute_type=compute,
-                                             cpu_threads=max(4, (os.cpu_count() or 4) // 2))
-                print("[INIT] Whisper ready.")
+                main, starter = config.WHISPER_MODEL_SIZE, config.WHISPER_STARTER_MODEL
+                try:
+                    self._whisper, self._name = self._open(main, offline=True), main
+                except Exception:
+                    print(f"[INIT] {main} is not downloaded yet; starting with {starter}")
+                    try:
+                        model = self._open(starter, offline=True)
+                    except Exception:
+                        model = self._open(starter)
+                    self._whisper, self._name = model, starter
+                    if main != starter:
+                        self._downloading = True
+                        threading.Thread(target=self._upgrade, daemon=True).start()
             return self._whisper
 
     def transcribe(self, audio: np.ndarray) -> dict:

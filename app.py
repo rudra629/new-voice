@@ -53,7 +53,7 @@ def get_status():
         "last_heard": detector.last_heard,
         "last_seconds": detector.last_seconds,
         "has_clip": detector.last_clip is not None,
-        "engine": detector.engine_state,
+        "engine": f"{detector.engine_state} {getattr(detector.stt, 'info', '')}".strip(),
         "mic": detector.mic_name,
         "noise_floor": round(detector.noise_floor, 1),
         "trigger_db": detector.trigger_db,
