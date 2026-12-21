@@ -1,7 +1,7 @@
 import os
 
 # --- DECIBEL / RECORDING SETTINGS (threshold is changeable live from the Web UI) ---
-DEFAULT_DB_THRESHOLD = 68.0  # ~60 = normal speech, ~75+ = shouting/screaming
+DEFAULT_DB_THRESHOLD = 55.0  # Laptop mics read shouting as ~65; raise it in noisy places
 DB_CALIBRATION_OFFSET = 94.0 # Converts dBFS to approximate dB SPL
 SAMPLE_RATE = 16000
 CHUNK_SECONDS = 0.1
