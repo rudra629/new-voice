@@ -14,7 +14,7 @@ uvicorn app:app --port 8001
 ```
 
 Open http://localhost:8001. The first start downloads the Whisper model (about 1.6 GB, once);
-until that finishes the smaller `small` model is used automatically.
+the website opens only after that finishes.
 You can use the "Test without mic" box straight away. Port 8001 leaves 8000 free for the ResQ Django backend.
 
 ## Speech engine

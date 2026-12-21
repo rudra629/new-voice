@@ -30,6 +30,9 @@ detector = DistressVoiceDetector(on_alert_callback=handle_new_alert)
 
 @app.on_event("startup")
 def startup_event():
+    # The port only opens after this returns, so the page never appears before the model is ready
+    if not config.ELEVENLABS_API_KEY:
+        detector.stt.load()
     detector.start()
 
 class ThresholdUpdate(BaseModel):
